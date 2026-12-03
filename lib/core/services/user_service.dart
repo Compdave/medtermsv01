@@ -18,15 +18,43 @@ class UserService {
   // ---------------------------------------------------------------------------
 
   /// Fetch the public.users row for the given [userId].
-  /// Throws [PostgrestException] if the user is not found.
+  ///
+  /// If the row is missing (e.g. the on_auth_user_created trigger did not run
+  /// when the account was created), it is created here with the same values
+  /// the trigger uses, so the user is never locked out of the home screen.
+  ///
+  /// Uses maybeSingle() rather than single(): single() returns a 406 on zero
+  /// rows whose Content-Type header Dart's http package cannot parse, which
+  /// hides the real error.
   static Future<UserModel> fetchUser(String userId) async {
-    final response = await _client
+    final existing = await _client
         .from(_table)
         .select()
         .eq('user_id', userId)
-        .single();
+        .maybeSingle();
+    if (existing != null) return UserModel.fromJson(existing);
 
-    return UserModel.fromJson(response);
+    final email = _client.auth.currentUser?.email;
+    final created = await _client
+        .from(_table)
+        .upsert({
+          'user_id': userId,
+          'email': email,
+          'display_name': email?.replaceAll('@rr.com', ''),
+        }, onConflict: 'user_id', ignoreDuplicates: true)
+        .select(); // list, not maybeSingle(): POST + maybeSingle hits the 406
+    if (created.isNotEmpty) return UserModel.fromJson(created.first);
+
+    // Row was created concurrently (ignoreDuplicates returns nothing): re-read.
+    final retry = await _client
+        .from(_table)
+        .select()
+        .eq('user_id', userId)
+        .maybeSingle();
+    if (retry == null) {
+      throw StateError('No user profile found for $userId');
+    }
+    return UserModel.fromJson(retry);
   }
 
   // ---------------------------------------------------------------------------

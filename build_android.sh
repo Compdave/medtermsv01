@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Bash port of build_android.ps1 for Linux/macOS.
+# Release builds run on local disk via ../build_local.sh (see ../LOCAL_BUILD.md).
 set -euo pipefail
 
 usage() {
@@ -70,7 +71,7 @@ apply_medterms() {
         echo "Launching MedTerms in debug mode..."
         flutter run --target lib/main.dart
     else
-        flutter build appbundle --release --target lib/main.dart
+        ../build_local.sh appbundle --release --target lib/main.dart
         cp build/app/outputs/bundle/release/app-release.aab build/app/outputs/bundle/release/medterms-release.aab
     fi
 }
@@ -102,7 +103,7 @@ apply_teas() {
         echo "Launching TEAS in debug mode..."
         flutter run --target lib/main_teas.dart
     else
-        flutter build appbundle --release --target lib/main_teas.dart
+        ../build_local.sh appbundle --release --target lib/main_teas.dart
         cp build/app/outputs/bundle/release/app-release.aab build/app/outputs/bundle/release/teas-release.aab
     fi
 }

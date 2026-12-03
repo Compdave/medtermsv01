@@ -32,9 +32,16 @@ class QuizService {
 
   /// Fetch a single quiz by [quizId].
   static Future<QuizModel> fetchQuiz(int quizId) async {
-    final response =
-        await _client.from('quiz').select().eq('quiz_id', quizId).single();
-
+    // maybeSingle(), not single(): single() returns a 406 on zero rows whose
+    // Content-Type header Dart's http package cannot parse.
+    final response = await _client
+        .from('quiz')
+        .select()
+        .eq('quiz_id', quizId)
+        .maybeSingle();
+    if (response == null) {
+      throw StateError('Quiz $quizId not found');
+    }
     return QuizModel.fromJson(response);
   }
 
