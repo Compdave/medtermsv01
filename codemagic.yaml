@@ -325,8 +325,8 @@ workflows:
       app_store_connect:
         auth: integration
         submit_to_testflight: true
-        beta_groups:
-          - Internal Testers
+        # No beta_groups: the TEAS "Internal Testers" group auto-distributes
+        # builds, and Apple rejects adding builds to it via the API.
 
 
 # ─────────────────────────────────────────────────────────────────────────────
