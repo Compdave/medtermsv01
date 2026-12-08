@@ -110,37 +110,50 @@ class RevenueCatService {
   // ---------------------------------------------------------------------------
 
   /// Purchase a package via RevenueCat.
-  /// Returns true if purchase was successful or already owned.
-  /// Throws [PurchasesErrorCode] on failure.
+  /// Returns [PurchaseOutcome.purchased] on a completed store transaction,
+  /// [PurchaseOutcome.alreadyOwned] when the store says this account
+  /// already owns the product, and [PurchaseOutcome.cancelled] when the user
+  /// backs out. Throws [PlatformException] on any other store error — use
+  /// [errorMessage] to turn it into something readable.
   ///
   /// After a successful purchase, the RC webhook fires → Supabase Edge
   /// Function → insertnewmodule. This is the *only* path that unlocks a
   /// paid module — see [ensureModuleUnlocked], which polls for it.
-  static Future<bool> purchasePackage(Package package) async {
+  static Future<PurchaseOutcome> purchasePackage(Package package) async {
     try {
-      // v9 API: PurchaseParams takes package as positional argument
+      // purchases_flutter reports every failure as a PlatformException
+      // whose code is a PurchasesErrorCode index — never a PurchasesError.
       await Purchases.purchase(PurchaseParams.package(package));
-      final customerInfo = await Purchases.getCustomerInfo();
-      return customerInfo.entitlements.active.isNotEmpty;
-    } on PurchasesError catch (e) {
-      if (e.code == PurchasesErrorCode.purchaseCancelledError) {
-        return false; // User cancelled — not an error
-      }
-      if (e.code == PurchasesErrorCode.productAlreadyPurchasedError) {
-        return true; // Already owned — treat as success so unlock flow runs
-      }
-      rethrow;
+      return PurchaseOutcome.purchased;
     } on PlatformException catch (e) {
-      // Google Play sometimes surfaces ITEM_ALREADY_OWNED as a raw
-      // PlatformException (code '6') before the RevenueCat SDK converts it.
       final details = e.details?.toString() ?? '';
-      if (e.code == '6' ||
-          details.contains('ProductAlreadyPurchasedError') ||
+      final code = _errorCode(e);
+      if (code == PurchasesErrorCode.purchaseCancelledError) {
+        return PurchaseOutcome.cancelled;
+      }
+      if (code == PurchasesErrorCode.productAlreadyPurchasedError ||
           details.contains('ITEM_ALREADY_OWNED')) {
-        return true;
+        return PurchaseOutcome.alreadyOwned;
       }
       rethrow;
     }
+  }
+
+  static PurchasesErrorCode? _errorCode(PlatformException e) {
+    try {
+      return PurchasesErrorHelper.getErrorCode(e);
+    } catch (_) {
+      return null; // non-numeric code — not a RevenueCat error
+    }
+  }
+
+  /// A short, user-facing message for a store error thrown by the SDK.
+  static String errorMessage(Object error) {
+    if (error is PlatformException) {
+      final message = error.message;
+      if (message != null && message.isNotEmpty) return message;
+    }
+    return 'Something went wrong with the store. Please try again.';
   }
 
   /// Returns true if the current user already owns any product.
@@ -151,13 +164,17 @@ class RevenueCatService {
   /// sign-in prompt so we use the cached getCustomerInfo() instead.
   static Future<bool> isAlreadyPurchased() async {
     try {
-      if (Platform.isAndroid) {
-        final info = await Purchases.restorePurchases();
-        return info.entitlements.active.isNotEmpty;
-      }
-      final info = await Purchases.getCustomerInfo();
+      // Time-boxed so a slow store connection can't leave the purchase
+      // sheet spinning — on timeout we fall through to the normal purchase
+      // screen, and an "already owned" answer from the store is handled
+      // there.
+      final info = await (Platform.isAndroid
+              ? Purchases.restorePurchases()
+              : Purchases.getCustomerInfo())
+          .timeout(const Duration(seconds: 10));
       return info.entitlements.active.isNotEmpty;
     } catch (e) {
+      debugPrint('RC isAlreadyPurchased error: $e');
       return false;
     }
   }
@@ -197,11 +214,15 @@ class RevenueCatService {
   /// directly — insertnewmodule now rejects paid-module inserts from
   /// anything but the service_role (i.e. the webhook), since the client
   /// can't be trusted to assert its own purchase actually happened.
+  ///
+  /// [isCancelled] is checked between polls so the caller can stop waiting
+  /// (e.g. the user closed the purchase sheet).
   static Future<bool> ensureModuleUnlocked({
     required String userId,
     required int quizId,
-    Duration timeout = const Duration(seconds: 15),
+    Duration timeout = const Duration(seconds: 20),
     Duration pollInterval = const Duration(seconds: 2),
+    bool Function()? isCancelled,
   }) async {
     final deadline = DateTime.now().add(timeout);
     while (true) {
@@ -211,7 +232,11 @@ class RevenueCatService {
       );
       if (unlocked) return true;
       if (DateTime.now().isAfter(deadline)) return false;
+      if (isCancelled?.call() ?? false) return false;
       await Future.delayed(pollInterval);
     }
   }
 }
+
+/// Result of [RevenueCatService.purchasePackage].
+enum PurchaseOutcome { purchased, alreadyOwned, cancelled }

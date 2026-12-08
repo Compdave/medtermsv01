@@ -63,15 +63,27 @@ class RevenuecatBottomSheet extends ConsumerStatefulWidget {
 class _RevenuecatBottomSheetState extends ConsumerState<RevenuecatBottomSheet> {
   Package? _package;
   bool _isLoadingPackage = true;
-  bool _isPurchasing = false;
   String? _priceString;
 
-  // Already-owned-but-unlock-pending state — Play/App Store confirms the
-  // user owns this product but our backend hasn't unlocked the module yet
-  // (the RC webhook hasn't landed). Kept distinct from "no product found"
-  // so an already-paying customer isn't told the price is unavailable.
+  /// True only while the store's own purchase dialog is up. This is the one
+  /// moment the sheet can't be closed.
+  bool _isPurchasing = false;
+
+  /// The store says this account owns the product (bought just now, or
+  /// earlier). From here on the main button only re-checks our server —
+  /// it never starts another store purchase.
   bool _alreadyOwned = false;
+
+  /// Waiting for the revenuecat-webhook to unlock the module server-side.
   bool _isConfirmingUnlock = false;
+
+  /// Shown inside the sheet. Snackbars sit behind the modal barrier and are
+  /// easy to miss, which made a slow unlock look like a frozen app.
+  String? _statusMessage;
+  bool _statusIsError = false;
+
+  /// Set when the user closes the sheet, so a running poll stops early.
+  bool _closed = false;
 
   @override
   void initState() {
@@ -79,166 +91,154 @@ class _RevenuecatBottomSheetState extends ConsumerState<RevenuecatBottomSheet> {
     _loadPackage();
   }
 
+  @override
+  void dispose() {
+    _closed = true;
+    super.dispose();
+  }
+
   Future<void> _loadPackage() async {
     // If RevenueCat already shows ownership, skip the purchase screen entirely
-    // and just ensure the module is unlocked in our backend.
+    // and just confirm the module is unlocked in our backend.
     final alreadyOwned = await RevenueCatService.isAlreadyPurchased();
+    if (!mounted) return;
     if (alreadyOwned) {
-      if (mounted) setState(() => _alreadyOwned = true);
-      await _unlockAndComplete();
+      setState(() {
+        _alreadyOwned = true;
+        _isLoadingPackage = false;
+      });
+      await _confirmUnlock();
       return;
     }
 
     final package = await RevenueCatService.fetchPackage(widget.apptype);
-    if (mounted) {
-      setState(() {
-        _package = package;
-        _priceString = package?.storeProduct.priceString;
-        _isLoadingPackage = false;
-      });
-    }
-  }
-
-  /// Called when the user already owns the product in RevenueCat.
-  /// Confirms the module is unlocked server-side, then closes the sheet.
-  Future<void> _unlockAndComplete() async {
-    if (mounted) {
-      setState(() {
-        _isConfirmingUnlock = true;
-      });
-    }
-    final userId = SupabaseService.currentUserId ?? '';
-    final email = SupabaseService.currentUser?.email ?? '';
-    try {
-      final unlocked = await RevenueCatService.ensureModuleUnlocked(
-        userId: userId,
-        quizId: widget.quizId,
-      );
-      if (!unlocked) {
-        if (mounted) {
-          setState(() {
-            _isLoadingPackage = false;
-            _isConfirmingUnlock = false;
-          });
-        }
-        return;
-      }
-      await CustomerService.upsertRevenueCatCustomer(
-        userId: userId,
-        email: email,
-      );
-      ref.invalidate(moduleListProvider);
-      if (mounted) {
-        Navigator.of(context).pop();
-        if (widget.onPurchaseComplete != null) {
-          widget.onPurchaseComplete!();
-        } else {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('"${widget.moduleName}" is ready to study!'),
-              backgroundColor: AppColors.primary,
-              behavior: SnackBarBehavior.floating,
-            ),
-          );
-        }
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _isLoadingPackage = false;
-          _isConfirmingUnlock = false;
-        });
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Unlock confirmation failed: $e'),
-            backgroundColor: Colors.red.shade700,
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-      }
-    }
+    if (!mounted) return;
+    setState(() {
+      _package = package;
+      _priceString = package?.storeProduct.priceString;
+      _isLoadingPackage = false;
+    });
   }
 
   Future<void> _purchase() async {
     if (_package == null) return;
-    setState(() => _isPurchasing = true);
+    setState(() {
+      _isPurchasing = true;
+      _statusMessage = null;
+    });
 
+    final PurchaseOutcome outcome;
     try {
-      final success = await RevenueCatService.purchasePackage(_package!);
-      if (!success) {
-        if (mounted) setState(() => _isPurchasing = false);
-        return;
-      }
+      outcome = await RevenueCatService.purchasePackage(_package!);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isPurchasing = false;
+        _statusMessage = 'Purchase failed: ${RevenueCatService.errorMessage(e)}';
+        _statusIsError = true;
+      });
+      return;
+    }
+    if (!mounted) return;
 
-      final userId = SupabaseService.currentUserId ?? '';
-      final email = SupabaseService.currentUser?.email ?? '';
-      final unlocked = await RevenueCatService.ensureModuleUnlocked(
+    if (outcome == PurchaseOutcome.cancelled) {
+      setState(() => _isPurchasing = false);
+      return;
+    }
+
+    setState(() {
+      _isPurchasing = false;
+      _alreadyOwned = true;
+    });
+    await _confirmUnlock();
+  }
+
+  /// Waits for the server to unlock the module, then closes the sheet.
+  /// On timeout or error the sheet stays open with an explanation and a
+  /// "Check Again" button — never a silent spinner.
+  Future<void> _confirmUnlock() async {
+    if (!mounted) return;
+    setState(() {
+      _isConfirmingUnlock = true;
+      _statusMessage = null;
+    });
+
+    final userId = SupabaseService.currentUserId ?? '';
+    final bool unlocked;
+    try {
+      unlocked = await RevenueCatService.ensureModuleUnlocked(
         userId: userId,
         quizId: widget.quizId,
+        isCancelled: () => _closed,
       );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isConfirmingUnlock = false;
+        _statusMessage =
+            "We couldn't reach the server to confirm your purchase. Check "
+            "your connection and tap Check Again. You won't be charged again.";
+        _statusIsError = true;
+      });
+      return;
+    }
+    if (!mounted) return;
 
-      if (!unlocked) {
-        if (mounted) {
-          setState(() => _isPurchasing = false);
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: const Text(
-                  'Purchase received — still confirming with the store. Check back in a moment.'),
-              backgroundColor: Colors.red.shade700,
-              behavior: SnackBarBehavior.floating,
-            ),
-          );
-        }
-        return;
-      }
+    if (!unlocked) {
+      setState(() {
+        _isConfirmingUnlock = false;
+        _statusMessage =
+            "Your purchase went through, but the store hasn't confirmed it "
+            "with us yet. This usually takes under a minute. Tap Check Again, "
+            "or close this and come back later. You won't be charged again.";
+        _statusIsError = false;
+      });
+      return;
+    }
 
+    // Customer record is bookkeeping only — never block the unlock on it.
+    try {
       await CustomerService.upsertRevenueCatCustomer(
         userId: userId,
-        email: email,
+        email: SupabaseService.currentUser?.email ?? '',
       );
-
-      ref.invalidate(moduleListProvider);
-
-      if (mounted) {
-        Navigator.of(context).pop();
-
-        // FIX: if a callback was provided (e.g. from selectMode), use it.
-        // Otherwise fall back to default snackbar behaviour.
-        if (widget.onPurchaseComplete != null) {
-          widget.onPurchaseComplete!();
-        } else {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('"${widget.moduleName}" unlocked! Ready to study.'),
-              backgroundColor: AppColors.primary,
-              behavior: SnackBarBehavior.floating,
-            ),
-          );
-        }
-      }
-    } on PurchasesError catch (e) {
-      if (mounted) {
-        setState(() => _isPurchasing = false);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Purchase failed: ${e.message}'),
-            backgroundColor: Colors.red.shade700,
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-      }
     } catch (e) {
-      if (mounted) {
-        setState(() => _isPurchasing = false);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Purchase failed: $e'),
-            backgroundColor: Colors.red.shade700,
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-      }
+      debugPrint('upsertRevenueCatCustomer failed: $e');
     }
+    if (!mounted) return;
+
+    ref.invalidate(moduleListProvider);
+    final messenger = ScaffoldMessenger.of(context);
+    Navigator.of(context).pop();
+    if (widget.onPurchaseComplete != null) {
+      widget.onPurchaseComplete!();
+    } else {
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text('"${widget.moduleName}" unlocked! Ready to study.'),
+          backgroundColor: AppColors.primary,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    }
+  }
+
+  void _close() {
+    _closed = true;
+    Navigator.of(context).pop();
+  }
+
+  String get _statusBoxText {
+    if (_isConfirmingUnlock) return 'Confirming your purchase…';
+    if (_alreadyOwned) return 'Purchased';
+    if (_priceString != null) return 'One-time Purchase: $_priceString';
+    return 'Price unavailable';
+  }
+
+  VoidCallback? get _mainButtonAction {
+    if (_isPurchasing || _isConfirmingUnlock || _isLoadingPackage) return null;
+    if (_alreadyOwned) return _confirmUnlock;
+    return _package == null ? null : _purchase;
   }
 
   @override
@@ -306,7 +306,7 @@ class _RevenuecatBottomSheetState extends ConsumerState<RevenuecatBottomSheet> {
                   border:
                       Border.all(color: Colors.white.withValues(alpha: 0.3)),
                 ),
-                child: (_isLoadingPackage || _isConfirmingUnlock)
+                child: _isLoadingPackage
                     ? const SizedBox(
                         width: 20,
                         height: 20,
@@ -314,11 +314,7 @@ class _RevenuecatBottomSheetState extends ConsumerState<RevenuecatBottomSheet> {
                             color: Colors.white, strokeWidth: 2),
                       )
                     : Text(
-                        _alreadyOwned
-                            ? 'Already purchased — confirming with server'
-                            : (_priceString != null
-                                ? 'One-time Purchase: $_priceString'
-                                : 'Price unavailable'),
+                        _statusBoxText,
                         textAlign: TextAlign.center,
                         style: const TextStyle(
                           fontSize: 16,
@@ -327,18 +323,31 @@ class _RevenuecatBottomSheetState extends ConsumerState<RevenuecatBottomSheet> {
                         ),
                       ),
               ),
+              if (_statusMessage != null) ...[
+                const SizedBox(height: 16),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: _statusIsError
+                        ? Colors.red.shade700.withValues(alpha: 0.85)
+                        : Colors.black.withValues(alpha: 0.2),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    _statusMessage!,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                        fontSize: 14, color: Colors.white, height: 1.4),
+                  ),
+                ),
+              ],
               const SizedBox(height: 24),
               SizedBox(
                 width: double.infinity,
                 height: 52,
                 child: ElevatedButton(
-                  onPressed: _alreadyOwned
-                      ? (_isConfirmingUnlock ? null : _unlockAndComplete)
-                      : (_isPurchasing ||
-                              _isLoadingPackage ||
-                              _package == null)
-                          ? null
-                          : _purchase,
+                  onPressed: _mainButtonAction,
                   style: ElevatedButton.styleFrom(
                     backgroundColor: AppColors.accent,
                     foregroundColor: Colors.white,
@@ -348,7 +357,7 @@ class _RevenuecatBottomSheetState extends ConsumerState<RevenuecatBottomSheet> {
                         borderRadius: BorderRadius.circular(16)),
                     elevation: 2,
                   ),
-                  child: (_isPurchasing || (_alreadyOwned && _isConfirmingUnlock))
+                  child: (_isPurchasing || _isConfirmingUnlock)
                       ? const SizedBox(
                           width: 22,
                           height: 22,
@@ -356,7 +365,7 @@ class _RevenuecatBottomSheetState extends ConsumerState<RevenuecatBottomSheet> {
                               color: Colors.white, strokeWidth: 2.5),
                         )
                       : Text(
-                          _alreadyOwned ? 'Try Again' : 'Purchase Now',
+                          _alreadyOwned ? 'Check Again' : 'Purchase Now',
                           style: const TextStyle(
                               fontSize: 17, fontWeight: FontWeight.w700),
                         ),
@@ -367,8 +376,9 @@ class _RevenuecatBottomSheetState extends ConsumerState<RevenuecatBottomSheet> {
                 width: double.infinity,
                 height: 52,
                 child: OutlinedButton(
-                  onPressed:
-                      _isPurchasing ? null : () => Navigator.of(context).pop(),
+                  // Closable at every step except while the store's own
+                  // purchase dialog is open.
+                  onPressed: _isPurchasing ? null : _close,
                   style: OutlinedButton.styleFrom(
                     foregroundColor: Colors.white,
                     side:
@@ -376,9 +386,9 @@ class _RevenuecatBottomSheetState extends ConsumerState<RevenuecatBottomSheet> {
                     shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(16)),
                   ),
-                  child: const Text('Cancel',
+                  child: Text(_alreadyOwned ? 'Close' : 'Cancel',
                       style:
-                          TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+                          const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
                 ),
               ),
             ],
